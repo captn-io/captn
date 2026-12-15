@@ -5,10 +5,51 @@ import logging
 import os
 import subprocess
 import time
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from .config import config
 from .common import parse_duration
+
+SCRIPT_OUTPUT_MAX_LINES = 20
+SCRIPT_OUTPUT_MAX_CHARS = 2000
+
+
+@dataclass
+class ScriptFailure:
+    """A failed pre-/post-script: short report message plus truncated script output."""
+    message: str
+    output: str = ""
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def build_script_failure(script_type: str, container_name: str, output: Optional[str], suffix: str = "") -> ScriptFailure:
+    """Create the report entry for a failed pre-/post-script."""
+    message = f"{script_type.capitalize()}-script failed for container '{container_name}'{suffix}"
+    return ScriptFailure(message=message, output=truncate_script_output(output))
+
+
+def truncate_script_output(output: Optional[str], max_lines: int = SCRIPT_OUTPUT_MAX_LINES, max_chars: int = SCRIPT_OUTPUT_MAX_CHARS) -> str:
+    """
+    Keep the tail of a script output for reports.
+
+    The end of the output usually carries the failing command and exit reason,
+    so leading lines are dropped first and marked with an ellipsis line.
+    """
+    if not output:
+        return ""
+
+    lines = output.strip("\n").splitlines()
+    truncated = len(lines) > max_lines
+    lines = lines[-max_lines:]
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        text = text.split("\n", 1)[1] if "\n" in text else text
+        truncated = True
+    return f"…\n{text}" if truncated else text
 
 
 def execute_pre_script(container_name: str, dry_run: bool = False, update_type: Optional[str] = None, old_version: Optional[str] = None, new_version: Optional[str] = None) -> Tuple[bool, str]:
@@ -27,8 +68,7 @@ def execute_pre_script(container_name: str, dry_run: bool = False, update_type: 
         new_version (str, optional): New image tag after the update
 
     Returns:
-        Tuple[bool, str]: (success, output) - success indicates if script executed successfully,
-                         output contains the script output or error message
+        Tuple[bool, str]: (success, output) - success indicates if script executed successfully, output contains the script output or error message
     """
     return _execute_script("pre", container_name, dry_run, update_type, old_version, new_version)
 
@@ -49,8 +89,7 @@ def execute_post_script(container_name: str, dry_run: bool = False, update_type:
         new_version (str, optional): New image tag after the update
 
     Returns:
-        Tuple[bool, str]: (success, output) - success indicates if script executed successfully,
-                         output contains the script output or error message
+        Tuple[bool, str]: (success, output) - success indicates if script executed successfully, output contains the script output or error message
     """
     return _execute_script("post", container_name, dry_run, update_type, old_version, new_version)
 
@@ -71,8 +110,7 @@ def _execute_script(script_type: str, container_name: str, dry_run: bool = False
         new_version (str, optional): New image tag after the update
 
     Returns:
-        Tuple[bool, str]: (success, output) - success indicates if script executed successfully,
-                         output contains the script output or error message
+        Tuple[bool, str]: (success, output) - success indicates if script executed successfully, output contains the script output or error message
     """
     script_config = _get_script_config(script_type)
 
@@ -99,10 +137,11 @@ def _execute_script(script_type: str, container_name: str, dry_run: bool = False
 
         if result["success"]:
             logging.info(f"{script_type.capitalize()}-script completed successfully", extra={"indent": 6})
-        else:
-            logging.error(f"{script_type.capitalize()}-script failed: {result['error']}", extra={"indent": 6})
+            return True, result["output"]
 
-        return result["success"], result["output"] or result["error"]
+        logging.error(f"{script_type.capitalize()}-script failed: {result['error']}", extra={"indent": 6})
+        # Exit reason last, so it survives tail truncation in reports
+        return False, "\n".join(part for part in (result["output"], result["error"]) if part)
 
     except Exception as e:
         error_msg = f"Failed to execute {script_type}-script: {e}"

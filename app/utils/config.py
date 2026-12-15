@@ -13,6 +13,7 @@ DEFAULTS = {
     },
     "update": {
         "delayBetweenUpdates": "2m",
+        "skipOlderTags": "true",
     },
     "updateVerification": {
         "maxWait": "480s",
@@ -50,6 +51,8 @@ DEFAULTS = {
         "apiUrl": "https://ghcr.io/v2",
         "pageCrawlLimit": "1000",
         "pageSize": "100",
+        "tagSeek": "true",
+        "rateLimitRetries": "3",
     },
     "logging": {"level": "INFO"},
     "registryAuth": {
@@ -393,6 +396,8 @@ class Config:
             if hasattr(update, "delayBetweenUpdates"):
                 if not self.is_valid_duration(update.delayBetweenUpdates):
                     errors.append("update.delayBetweenUpdates must be a valid duration (e.g., '15s', '2m', '1h')")
+            if not isinstance(update.skipOlderTags, bool):
+                errors.append("update.skipOlderTags must be true or false")
 
         # Validate updateVerification section
         if "updateVerification" in self._namespaces:
@@ -478,6 +483,12 @@ class Config:
                 if hasattr(ghcr, field):
                     if not isinstance(getattr(ghcr, field), int) or getattr(ghcr, field) <= 0:
                         errors.append(f"ghcr.{field} must be a positive integer")
+
+            if not isinstance(ghcr.tagSeek, bool):
+                errors.append("ghcr.tagSeek must be true or false")
+            retries = ghcr.rateLimitRetries
+            if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+                errors.append("ghcr.rateLimitRetries must be a non-negative integer")
 
         # Validate registryAuth section
         if "registryAuth" in self._namespaces:
@@ -892,6 +903,14 @@ timeout =
 # Default: "{DEFAULTS['update']['delayBetweenUpdates']}" (2 minutes)
 delayBetweenUpdates =
 
+# Ignore tags whose image is older than the running image
+# Protects against tags that look like a higher version but belong to an old
+# versioning scheme (e.g. 8.1.2135 published years before 2.14.5). Tags without
+# a known creation date are kept and only ordered by version.
+# Possible values: true, false
+# Default: {DEFAULTS['update']['skipOlderTags']}
+skipOlderTags =
+
 [updateVerification]
 # Maximum time to wait for a container to become stable after update
 # If container doesn't become stable within this time, it's considered failed
@@ -1090,6 +1109,22 @@ pageCrawlLimit =
 #   Examples: 10, 50, 100
 # Default: {DEFAULTS['ghcr']['pageSize']}
 pageSize =
+
+# Start the tag crawl near the running tag instead of at the first tag
+# Applies to ghcr.io and all other OCI registries (GitLab, Harbor, ...). Avoids
+# crawling thousands of unrelated tags (e.g. commit-*) and the rate limits that
+# come with it. Falls back to a full crawl when the registry does not support it.
+# Possible values: true, false
+# Default: {DEFAULTS['ghcr']['tagSeek']}
+tagSeek =
+
+# Retries per request after HTTP 429 (rate limit) during the tag crawl
+# Waits as long as the registry asks for (Retry-After, max. 60s), otherwise 5s, 10s, 20s, ...
+# Possible values: Integer
+#   Minimum: 0 (fail immediately)
+#   Examples: 0, 3, 5
+# Default: {DEFAULTS['ghcr']['rateLimitRetries']}
+rateLimitRetries =
 
 [logging]
 # Logging level for captn

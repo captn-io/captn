@@ -3,13 +3,14 @@
 
 import logging
 
+from ..config import config
 from . import docker, ghcr, oci
-from .generic import clear_last_discovery_error, get_last_discovery_error
+from .generic import clear_last_discovery_error, filter_older_tags, get_last_discovery_error
 
 logger = logging.getLogger(__name__)
 
 
-def get_image_tags(imageName, imageUrl, registry, imageTagsUrl, imageTag):
+def get_image_tags(imageName, imageUrl, registry, imageTagsUrl, imageTag, imageCreated=None):
     """
     Retrieve available image tags from a container registry.
 
@@ -45,6 +46,9 @@ def get_image_tags(imageName, imageUrl, registry, imageTagsUrl, imageTag):
             extra={"indent": 2},
         )
         return None
+
+    if config.update.skipOlderTags and imageTag:
+        tags = filter_older_tags(tags, imageTag, imageCreated)
 
     logger.debug(
         f"A total of {len(tags)} image tags relevant for update processing have been retrieved from '{registry}'",

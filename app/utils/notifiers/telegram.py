@@ -2,12 +2,33 @@ import requests
 import logging
 import json
 import os
+from html import escape
 from .base import BaseNotifier
 from .report import format_duration, update_type_emoji
+from ..scripts import truncate_script_output
 from typing import List, Dict, Any
 from datetime import datetime
 
 TELEGRAM_MAX_LENGTH = 4096
+TELEGRAM_SCRIPT_OUTPUT_MAX_LINES = 8
+TELEGRAM_SCRIPT_OUTPUT_MAX_CHARS = 600
+
+
+def _format_error_lines(detail: Dict[str, Any], icon: str) -> List[str]:
+    """Render error_message and optional script output of an update entry."""
+    lines = []
+    error_message = detail.get("error_message")
+    error_output = detail.get("error_output")
+    if error_message:
+        lines.append(f"<code>   {icon} {escape(str(error_message))}</code>")
+    if error_output:
+        output = truncate_script_output(
+            error_output,
+            max_lines=TELEGRAM_SCRIPT_OUTPUT_MAX_LINES,
+            max_chars=TELEGRAM_SCRIPT_OUTPUT_MAX_CHARS,
+        )
+        lines.append(f"<pre>{escape(output)}</pre>")
+    return lines
 
 class TelegramNotifier(BaseNotifier):
     def __init__(self, token: str, chatId: str, enabled: bool = True):
@@ -230,8 +251,9 @@ class TelegramNotifier(BaseNotifier):
         """
         Split text into chunks <= TELEGRAM_MAX_LENGTH.
 
-        This method splits long messages into smaller chunks that fit within
-        Telegram's message length limits.
+        Splits at line boundaries and keeps multi-line <pre> blocks together, so
+        no chunk ends inside an HTML tag (Telegram rejects unbalanced markup).
+        Only a single block longer than the limit is cut hard.
 
         Parameters:
             text (str): Text to split
@@ -239,7 +261,36 @@ class TelegramNotifier(BaseNotifier):
         Returns:
             List[str]: List of message chunks
         """
-        return [text[i:i+TELEGRAM_MAX_LENGTH] for i in range(0, len(text), TELEGRAM_MAX_LENGTH)]
+        if len(text) <= TELEGRAM_MAX_LENGTH:
+            return [text]
+
+        blocks: List[str] = []
+        pending: List[str] = []
+        for line in text.split("\n"):
+            pending.append(line)
+            joined = "\n".join(pending)
+            if joined.count("<pre>") <= joined.count("</pre>"):
+                blocks.append(joined)
+                pending = []
+        if pending:
+            blocks.append("\n".join(pending))
+
+        chunks: List[str] = []
+        current = ""
+        for block in blocks:
+            candidate = f"{current}\n{block}" if current else block
+            if len(candidate) <= TELEGRAM_MAX_LENGTH:
+                current = candidate
+                continue
+            if current:
+                chunks.append(current)
+            while len(block) > TELEGRAM_MAX_LENGTH:
+                chunks.append(block[:TELEGRAM_MAX_LENGTH])
+                block = block[TELEGRAM_MAX_LENGTH:]
+            current = block
+        if current:
+            chunks.append(current)
+        return chunks
 
     def _send_chunk(self, chunk: str):
         """
@@ -366,6 +417,7 @@ class TelegramNotifier(BaseNotifier):
                 lines.append(f"<code>{old_version} → {new_version}</code>")
                 lines.append(f"<code>   {update_type_emoji(update_type)} {update_type}</code>")
                 lines.append(f"<code>   ⏱️ {duration_str}</code>")
+                lines.extend(_format_error_lines(detail, "⚠️"))
 
             if len(successful_updates) > 10:
                 lines.append(f"... and {len(successful_updates) - 10} more")
@@ -380,7 +432,6 @@ class TelegramNotifier(BaseNotifier):
                 new_version = detail.get("new_version", "Unknown")
                 update_type = detail.get("update_type", "Unknown")
                 duration = detail.get("duration")
-                error_message = detail.get("error_message")
 
                 hide_update_meta = (
                     str(update_type).lower() == "unknown"
@@ -403,8 +454,7 @@ class TelegramNotifier(BaseNotifier):
                     lines.append(f"<code>{old_version} → {new_version}</code>")
                     lines.append(f"<code>   {update_type_emoji(update_type)} {update_type}</code>")
                     lines.append(f"<code>   ⏱️ {duration_str}</code>")
-                if error_message:
-                    lines.append(f"<code>   ❌ {error_message}</code>")
+                lines.extend(_format_error_lines(detail, "❌"))
 
             if len(failed_updates) > 10:
                 lines.append(f"... and {len(failed_updates) - 10} more")
@@ -418,14 +468,14 @@ class TelegramNotifier(BaseNotifier):
                 reason = detail.get("reason", "Unknown")
                 lines.append(f"")
                 lines.append(f"<b>{container_name}</b>")
-                lines.append(f"<code>{reason}</code>")
+                lines.append(f"<code>{escape(str(reason))}</code>")
             lines.append("")
 
         # Warnings
         if warnings:
             lines.append("<b>⚠️ Warnings:</b>")
             for warning in warnings[:3]:  # Limit to first 3 warnings
-                lines.append(f"• {warning}")
+                lines.append(f"• {escape(str(warning))}")
             if len(warnings) > 3:
                 lines.append(f"   ... and {len(warnings) - 3} more")
             lines.append("")

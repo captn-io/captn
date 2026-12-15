@@ -78,8 +78,15 @@ class NotificationManager:
         duration: float = None,
         status: str = "succeeded",
         error_message: str = None,
+        error_output: str = None,
     ):
-        """Add an update to the statistics."""
+        """
+        Add an update to the statistics.
+
+        error_message is a short, single-line reason. error_output carries
+        optional multi-line detail (e.g. truncated pre-/post-script output)
+        and may also accompany a succeeded update as a warning.
+        """
         detail = {
             "container_name": container_name,
             "old_version": old_version,
@@ -90,6 +97,8 @@ class NotificationManager:
         }
         if error_message:
             detail["error_message"] = error_message
+        if error_output:
+            detail["error_output"] = error_output
 
         self.update_stats["update_details"].append(detail)
 

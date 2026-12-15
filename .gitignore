@@ -63,4 +63,8 @@ ehthumbs.db
 /.dev/*.log
 /.dev/*.md
 /.dev/*.txt
+.dev/live/
 
+# Dev and Testing
+Makefile
+.dev

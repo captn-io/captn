@@ -34,14 +34,14 @@ jobs:
       with:
         python-version: '3.11'
 
-    - name: Install pip-licenses
+    - name: Create license-check environment
       run: |
         python -m pip install --upgrade pip
-        pip install pip-licenses
-
-    - name: Install project dependencies
-      run: |
-        pip install -r requirements.txt
+        python -m venv .license-venv
+        .license-venv/bin/pip install --upgrade pip
+        # Project deps first, then the checker — only requirements.txt is under review.
+        .license-venv/bin/pip install -r requirements.txt
+        .license-venv/bin/pip install 'pip-licenses==5.5.5'
 
     - name: Check licenses compatibility
       run: |
@@ -56,12 +56,17 @@ jobs:
         echo "  - Python Software Foundation License"
         echo "  - ISC License (ISC)"
         echo ""
+        echo "Ignored (packaging tooling, not runtime deps): pip, setuptools, wheel,"
+        echo "pip-licenses, prettytable, wcwidth"
+        echo ""
 
-        # Generate license report and check compatibility
-        pip-licenses \
+        # setuptools 79+ ships License-File only (MIT) and no License / Classifier
+        # metadata, so pip-licenses reports UNKNOWN. Ignore packaging tooling.
+        .license-venv/bin/pip-licenses \
           --format=markdown \
           --with-license-file \
           --no-license-path \
+          --ignore-packages pip setuptools wheel pip-licenses prettytable wcwidth \
           --allow-only="\
             Apache-2.0 OR BSD-2-Clause;\
             Apache-2.0;\
@@ -78,13 +83,6 @@ jobs:
             ISC;\
             ISC License (ISCL)"
 
-        # Check if the command succeeded
-        if [ $? -ne 0 ]; then
-          echo "❌ ERROR: Found dependencies with incompatible licenses!"
-          echo "Please review the output above and replace incompatible dependencies."
-          exit 1
-        fi
-
         echo ""
         echo "✅ All dependencies are compatible with AGPL-3.0!"
 
@@ -92,12 +90,21 @@ jobs:
       if: always()
       run: |
         echo "=== Detailed License Report ==="
-        pip-licenses --format=markdown --with-license-file --no-license-path
+        .license-venv/bin/pip-licenses \
+          --format=markdown \
+          --with-license-file \
+          --no-license-path \
+          --ignore-packages pip setuptools wheel pip-licenses prettytable wcwidth
 
     - name: Generate JSON report for artifacts
       if: always()
       run: |
-        pip-licenses --format=json --with-license-file --no-license-path > license-report.json
+        .license-venv/bin/pip-licenses \
+          --format=json \
+          --with-license-file \
+          --no-license-path \
+          --ignore-packages pip setuptools wheel pip-licenses prettytable wcwidth \
+          > license-report.json
 
     - name: Upload license report
       if: always()

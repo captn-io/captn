@@ -3,14 +3,18 @@
 
 import logging
 import re
+from datetime import timedelta
 from typing import Optional
 
 from packaging.version import Version
-from ..common import normalize_version
+from ..common import normalize_version, parse_timestamp
 
 logger = logging.getLogger(__name__)
 
 _last_discovery_error: Optional[str] = None
+
+# Registries rebuild several maintained tags in one batch; a newer tag pushed a few minutes before the running one must not count as older.
+OLDER_TAG_TOLERANCE = timedelta(days=1)
 
 
 def set_last_discovery_error(message: Optional[str]) -> None:
@@ -131,6 +135,44 @@ def sort_tags(tags):
     return sorted(tags, key=sort_key, reverse=True)  # reverse=True for descending order
 
 
+def filter_older_tags(tags, imageTag, fallback_created=None):
+    """
+    Drop tags whose image is older than the running image.
+
+    Parameters:
+        tags (list): Tag dicts with 'name' and 'last_updated', newest version first
+        imageTag (str): Running tag
+        fallback_created (str, optional): Creation timestamp of the running image
+
+    Returns:
+        list: Tags without those older than the running image
+    """
+    reference = None
+    for tag in tags:
+        if isinstance(tag, dict) and tag.get("name") == imageTag:
+            reference = parse_timestamp(tag.get("last_updated"))
+            break
+    if reference is None:
+        reference = parse_timestamp(fallback_created)
+    if reference is None:
+        logger.debug("No creation date for the running image - tags are ordered by version only", extra={"indent": 2})
+        return tags
+
+    cutoff = reference - OLDER_TAG_TOLERANCE
+    kept = []
+    for tag in tags:
+        name = extract_tag_name(tag)
+        created = parse_timestamp(tag.get("last_updated")) if isinstance(tag, dict) else None
+        if name != imageTag and created is not None and created < cutoff:
+            logger.debug(
+                f"Ignoring tag '{name}' - image from {created.isoformat()} is older than the running image ({reference.isoformat()})",
+                extra={"indent": 2},
+            )
+            continue
+        kept.append(tag)
+    return kept
+
+
 def truncate_tags(tags, imageTag):
     """
     Truncate the list of sorted tags to only include tags from (and including) the given imageTag upward.
@@ -147,8 +189,7 @@ def truncate_tags(tags, imageTag):
         imageTag (str): Tag to truncate from (inclusive)
 
     Returns:
-        list: Truncated list of tags from the specified tag upward, or empty list
-              if imageTag is not found in tags.
+        list: Truncated list of tags from the specified tag upward, or empty list if imageTag is not found in tags.
     """
     truncated = []
     for tag in tags:

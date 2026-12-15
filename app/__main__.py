@@ -16,7 +16,7 @@ from .utils.registries import get_image_tags
 from .utils.registries.generic import get_last_discovery_error
 from .utils.common import setup_logging
 from .utils.config import config, create_example_config
-from .utils.scripts import execute_pre_script, execute_post_script, should_continue_on_pre_failure, should_rollback_on_post_failure
+from .utils.scripts import build_script_failure, execute_pre_script, execute_post_script, should_continue_on_pre_failure, should_rollback_on_post_failure
 from .utils.notifiers import notification_manager
 from .utils.interrupt import install_interrupt_handlers
 
@@ -342,6 +342,7 @@ def main():
                     if ":" in container_inspect_data["Config"]["Image"]
                     else None
                 ),
+                imageCreated=image_inspect_data.get("Created"),
             )
         except Exception as e:
             error_msg = f"Failed to inspect container '{container.name}': {e}"
@@ -385,8 +386,8 @@ def main():
                         image_reference=image_metadata.get("reference") if image_metadata else None,
                         update_type=update_type,
                         age=(
-                            int((datetime.now(timezone.utc) - datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)).total_seconds() / 60)
-                            if (ts := remote_image_tag.get("last_updated"))
+                            int((datetime.now(timezone.utc) - ts).total_seconds() / 60)
+                            if (ts := common.parse_timestamp(remote_image_tag.get("last_updated")))
                             else None
                         ),
                         old_version=(
@@ -437,8 +438,8 @@ def main():
                             new_version=remote_image_tag.get("name"),
                         )
                         if not pre_success and not should_continue_on_pre_failure():
-                            error_msg = f"Pre-script failed for container '{container.name}'"
-                            logging.error(error_msg, extra={"indent": 4})
+                            failure = build_script_failure("pre", container.name, pre_output)
+                            logging.error(failure.message, extra={"indent": 4})
                             new_tag = remote_image_tag.get("name") if remote_image_tag else "Unknown"
                             update_duration = time.time() - update_start_time
                             notification_manager.add_update_detail(
@@ -448,7 +449,8 @@ def main():
                                 update_type=update_type,
                                 duration=update_duration,
                                 status="failed",
-                                error_message=error_msg,
+                                error_message=failure.message,
+                                error_output=failure.output,
                             )
                             continue
 
@@ -515,8 +517,12 @@ def main():
                                         old_version=current_tag,
                                         new_version=new_tag,
                                         update_type=update_type,
-                                        duration=update_duration
+                                        duration=update_duration,
+                                        error_message=str(recreate_error) if recreate_error else None,
+                                        error_output=getattr(recreate_error, "output", None),
                                     )
+                                    if recreate_error:
+                                        notification_manager.add_warning(str(recreate_error))
 
                                 except Exception as e:
                                     error_msg = f"Update failed for container '{new_container.name}': {e}"
@@ -532,7 +538,7 @@ def main():
                                         error_message=error_msg,
                                     )
                             else:
-                                error_msg = recreate_error or f"Failed to recreate container '{container.name}'"
+                                error_msg = str(recreate_error) if recreate_error else f"Failed to recreate container '{container.name}'"
                                 logging.error(error_msg, extra={"indent": 4})
                                 update_duration = time.time() - update_start_time
                                 notification_manager.add_update_detail(
@@ -543,6 +549,7 @@ def main():
                                     duration=update_duration,
                                     status="failed",
                                     error_message=error_msg,
+                                    error_output=getattr(recreate_error, "output", None),
                                 )
 
                         # 4. Wait for some seconds

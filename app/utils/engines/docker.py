@@ -14,7 +14,7 @@ from docker.types import Mount
 
 from ..common import get_container_backup_name, parse_duration
 from ..config import config
-from ..scripts import execute_post_script, should_rollback_on_post_failure
+from ..scripts import build_script_failure, execute_post_script, should_rollback_on_post_failure
 
 logging = logging.getLogger(__name__)
 
@@ -713,10 +713,13 @@ def get_container_spec(client, container_inspect_data, container_name, image, im
     else:
         merged_labels = container_labels
 
+    host_config_spec = client.api.create_host_config(**host_config_clean)
+    host_config_spec.update(get_preserved_host_config(host_config, mounts))
+
     spec = {
         "name": container_name,
         "image": image,
-        "host_config": client.api.create_host_config(**host_config_clean),
+        "host_config": host_config_spec,
         "networking_config": client.api.create_networking_config(
             {
                 k: {
@@ -744,11 +747,112 @@ def get_container_spec(client, container_inspect_data, container_name, image, im
         "volumes": config.get("Volumes"),
         "healthcheck": config.get("Healthcheck"),
         "ports": config.get("ExposedPorts"),
+        "domainname": config.get("Domainname"),
+        "network_disabled": config.get("NetworkDisabled"),
+        "stop_timeout": config.get("StopTimeout"),
     }
+
+    # StopSignal is inherited from the image unless set at create time; copying an
+    # image default would pin it and hide a change in the new image
+    old_image_stop_signal = ((image_inspect_data or {}).get("Config") or {}).get("StopSignal")
+    if config.get("StopSignal") and config.get("StopSignal") != old_image_stop_signal:
+        optional_keys["stop_signal"] = config.get("StopSignal")
 
     spec.update({k: v for k, v in optional_keys.items() if v})
 
     return spec
+
+
+# HostConfig fields copied verbatim (Docker API names) on recreate. Daemon-assigned
+# defaults (MaskedPaths, ReadonlyPaths, ConsoleSize, ContainerIDFile) and obsolete
+# fields (KernelMemory, LxcConf, InitPath) are left to the daemon.
+PRESERVED_HOST_CONFIG_KEYS = (
+    "Sysctls",
+    "ExtraHosts",
+    "DnsSearch",
+    "DnsOptions",
+    "PidMode",
+    "IpcMode",
+    "UTSMode",
+    "UsernsMode",
+    "CgroupnsMode",
+    "Runtime",
+    "Init",
+    "GroupAdd",
+    "VolumesFrom",
+    "VolumeDriver",
+    "AutoRemove",
+    "ShmSize",
+    "OomKillDisable",
+    "OomScoreAdj",
+    "PidsLimit",
+    "Memory",
+    "MemorySwap",
+    "MemoryReservation",
+    "MemorySwappiness",
+    "NanoCpus",
+    "CpuShares",
+    "CpuPeriod",
+    "CpuQuota",
+    "CpuRealtimePeriod",
+    "CpuRealtimeRuntime",
+    "CpuCount",
+    "CpuPercent",
+    "CpusetCpus",
+    "CpusetMems",
+    "CgroupParent",
+    "BlkioWeight",
+    "BlkioWeightDevice",
+    "BlkioDeviceReadBps",
+    "BlkioDeviceWriteBps",
+    "BlkioDeviceReadIOps",
+    "BlkioDeviceWriteIOps",
+    "DeviceRequests",
+    "DeviceCgroupRules",
+    "StorageOpt",
+    "Isolation",
+)
+
+
+def _convert_inspect_links(links):
+    """Convert inspect links ("/db:/web/alias") into create format ("db:alias")."""
+    converted = []
+    for link in links or []:
+        source, _, target = link.partition(":")
+        if not source or not target:
+            continue
+        converted.append(f"{source.lstrip('/')}:{target.rstrip('/').rsplit('/', 1)[-1]}")
+    return converted
+
+
+def get_preserved_host_config(host_config, mounts=None):
+    """
+    Return create-time HostConfig fields that docker-py's create_host_config does not map.
+
+    Values are taken from the container inspect payload in Docker API format.
+    Empty values (None, 0, "", [], {}) are omitted so daemon defaults apply.
+
+    Parameters:
+        host_config (dict): HostConfig section of the container inspect payload
+        mounts (list, optional): Mounts already passed to the new container; used to
+            avoid duplicating tmpfs destinations
+
+    Returns:
+        dict: HostConfig entries to merge into the new container's HostConfig
+    """
+    preserved = {key: host_config.get(key) for key in PRESERVED_HOST_CONFIG_KEYS if host_config.get(key)}
+
+    links = _convert_inspect_links(host_config.get("Links"))
+    if links:
+        preserved["Links"] = links
+
+    # --tmpfs lives in HostConfig.Tmpfs, --mount type=tmpfs in Mounts
+    mount_targets = {m.get("Target") for m in (mounts or [])}
+    tmpfs = {path: opts for path, opts in (host_config.get("Tmpfs") or {}).items() if path not in mount_targets}
+    if tmpfs:
+        preserved["Tmpfs"] = tmpfs
+
+    return preserved
 
 
 def verify_container_start(container, dry_run=False):
@@ -993,7 +1097,9 @@ def recreate_container(client, container, image, container_inspect_data, dry_run
         new_version (str, optional): Image tag after the update
 
     Returns:
-        Tuple of (container, error_message). On success: (container, None). On failure: (None, error_message).
+        Tuple of (container, error). On success: (container, None). On failure: (None, error).
+        A failed post-script without rollback returns (container, ScriptFailure).
+        error is a message string or a ScriptFailure carrying the script output.
     """
     original_name = container.name
     backup_name = get_container_backup_name(original_name)
@@ -1096,12 +1202,19 @@ def recreate_container(client, container, image, container_inspect_data, dry_run
         # Execute post-script after successful container recreation
         post_success, post_output = execute_post_script(original_name, dry_run, update_type=update_type, old_version=old_version, new_version=new_version)
         if not post_success:
-            error_msg = f"Post-script failed for container '{original_name}'"
-            logging.error(error_msg, extra={"indent": 4})
+            rollback_on_failure = should_rollback_on_post_failure()
+            failure = build_script_failure(
+                "post",
+                original_name,
+                post_output,
+                suffix="" if rollback_on_failure else " (no rollback, rollbackOnFailure is disabled)",
+            )
+            logging.error(failure.message, extra={"indent": 4})
 
-            if should_rollback_on_post_failure():
+            if rollback_on_failure:
                 rollback()
-                return None, error_msg
+                return None, failure
+            return (new_container if not dry_run else container), failure
 
         return (new_container if not dry_run else container), None
 

@@ -226,6 +226,27 @@ delayBetweenUpdates = 2m
 
 **Note:** Only applies when progressive upgrades are enabled in the rule and multiple versions are being applied.
 
+#### `skipOlderTags`
+
+Ignore tags whose image is older than the running image.
+
+- **Type:** Boolean
+- **Default:** `true`
+- **Values:** `true`, `false`
+
+**Purpose:** Some repositories keep tags from an old versioning scheme that look like a higher version than the current one (e.g. Lidarr `8.1.2135` from years ago vs. the current `2.14.5`). Such tags are dropped before update evaluation.
+
+**How it works:**
+- The reference is the date of the running tag in the registry listing (Docker Hub `last_updated`, OCI image creation date). If the registry has no date for it, the creation date of the local image is used.
+- A tag is dropped only if its image is more than one day older than the reference. The tolerance covers registries that rebuild several maintained tags in one batch.
+- Tags without a known date are kept and ordered by version as before.
+
+**Example:**
+```ini
+[update]
+skipOlderTags = true
+```
+
 ---
 
 ### `[updateVerification]`
@@ -552,7 +573,9 @@ rollbackOnFailure = true
 
 **Options:**
 - `true`: Rollback to previous version if post-script fails (recommended)
-- `false`: Keep updated version even if post-script fails
+- `false`: Keep updated version even if post-script fails. The update is still reported as successful, with the post-script failure and its output as a warning.
+
+**Script output in reports:** When a pre- or post-script fails, Telegram and email reports show the failure together with the last lines of the script output (exit reason included). Long output is shortened from the top: email shows up to 20 lines / 2000 characters, Telegram up to 8 lines / 600 characters per entry.
 
 **Complete Example:**
 ```ini
@@ -626,7 +649,7 @@ Credential shapes:
 
 - **OCI v2 required:** The registry must support the Distribution API endpoint `GET /v2/{repository}/tags/list`. Registries with non-standard APIs are not supported.
 - **`latest` tag:** Containers pinned to `latest` may not receive semver-based update suggestions, because tag filtering requires a concrete version string to match against. Prefer explicit version tags (e.g. `1.2.3`) where updates are desired.
-- **Pagination:** OCI v2 registries use `pageCrawlLimit` and `pageSize` from `[ghcr]` (defaults: 1000 pages × 100 tags).
+- **Pagination:** OCI v2 registries use `pageCrawlLimit`, `pageSize`, `tagSeek` and `rateLimitRetries` from `[ghcr]` (defaults: 1000 pages × 100 tags, seek enabled, 3 retries). If the page limit is reached before the end of the tag list, discovery fails for that image instead of evaluating an incomplete list — see [`tagSeek`](#tagseek).
 - **Docker Hub anonymous pagination:** Without Docker Hub credentials, Docker Hub rejects tag list requests beyond an offset of about **1000 tags** (HTTP 403, e.g. page 11 with `pageSize = 100`) with a message such as *pagination offset too large for anonymous requests; sign in to page further*. Large public repositories (for example `library/lidarr`) often exceed this limit. captn then aborts tag discovery for that image, logs an error, and does **not** treat the failure as “no updates available”. To crawl the full tag list (including major/minor candidates), enable `[registryAuth]` and add Docker Hub credentials for `https://registry.hub.docker.com/v2` in `registry-credentials.json` (see below).
 
 ---
@@ -739,12 +762,56 @@ Number of images to fetch per API request.
 pageSize = 100
 ```
 
+#### `tagSeek`
+
+Start the tag crawl near the running tag instead of at the first tag.
+
+- **Type:** Boolean
+- **Default:** `true`
+- **Values:** `true`, `false`
+
+**Applies to:** GHCR and all other OCI v2 registries.
+
+**Purpose:** Repositories with thousands of unrelated tags otherwise need many requests before the version tags appear, which quickly hits registry rate limits (HTTP 429).
+
+**How it works:**
+- **ghcr.io / lscr.io** list tags in push order (oldest first). captn starts the listing right after the running tag (`last=<running tag>`) and only crawls tags pushed later.
+- **Other OCI registries** (GitLab, Harbor, …) list tags in lexical order. captn starts at the literal prefix of the running tag (`v3.1.0` → `v`) and stops once the listing has passed all tags that can match the running tag's pattern.
+- If a registry does not behave as expected (unsorted listing, seek not supported, running tag not found), captn falls back to a full crawl automatically.
+- An incomplete crawl (page limit reached) is treated as a discovery failure.
+
+**Example:**
+```ini
+[ghcr]
+tagSeek = true
+```
+
+#### `rateLimitRetries`
+
+Retries per request after HTTP 429 (rate limit) during the OCI tag crawl.
+
+- **Type:** Integer
+- **Default:** `3`
+- **Minimum:** `0` (fail immediately)
+
+**Purpose:** captn waits as long as the registry asks via `Retry-After` (max. 60s per retry), otherwise 5s, 10s, 20s, … and continues the crawl where it stopped. When all retries are used up, discovery fails for that image.
+
+**Note:** Anonymous GHCR access has a low rate limit. A GitHub token in [registry-credentials.json](#registry-credentialsjson) raises it considerably.
+
+**Example:**
+```ini
+[ghcr]
+rateLimitRetries = 3
+```
+
 **Complete Example:**
 ```ini
 [ghcr]
 apiUrl = https://ghcr.io/v2
 pageCrawlLimit = 1000
 pageSize = 100
+tagSeek = true
+rateLimitRetries = 3
 ```
 
 ---
@@ -2085,6 +2152,14 @@ timeout =
 # Default: "2m" (2 minutes)
 delayBetweenUpdates =
 
+# Ignore tags whose image is older than the running image
+# Protects against tags that look like a higher version but belong to an old
+# versioning scheme (e.g. 8.1.2135 published years before 2.14.5). Tags without
+# a known creation date are kept and only ordered by version.
+# Possible values: true, false
+# Default: true
+skipOlderTags =
+
 [updateVerification]
 # Maximum time to wait for a container to become stable after update
 # If container doesn't become stable within this time, it's considered failed
@@ -2283,6 +2358,22 @@ pageCrawlLimit =
 #   Examples: 10, 50, 100
 # Default: 100
 pageSize =
+
+# Start the tag crawl near the running tag instead of at the first tag
+# Applies to ghcr.io and all other OCI registries (GitLab, Harbor, ...). Avoids
+# crawling thousands of unrelated tags (e.g. commit-*) and the rate limits that
+# come with it. Falls back to a full crawl when the registry does not support it.
+# Possible values: true, false
+# Default: true
+tagSeek =
+
+# Retries per request after HTTP 429 (rate limit) during the tag crawl
+# Waits as long as the registry asks for (Retry-After, max. 60s), otherwise 5s, 10s, 20s, ...
+# Possible values: Integer
+#   Minimum: 0 (fail immediately)
+#   Examples: 0, 3, 5
+# Default: 3
+rateLimitRetries =
 
 [logging]
 # Logging level for captn

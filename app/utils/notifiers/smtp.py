@@ -1,6 +1,7 @@
 import smtplib
 import logging
 import os
+from html import escape
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
@@ -447,6 +448,18 @@ class SMTPNotifier(BaseNotifier):
             margin: 6px 0;
             line-height: 1.5;
         }}
+        .script-output {{
+            font-family: SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 12px;
+            color: #212529;
+            background: #f8f9fa;
+            border: 1px solid #e9ecef;
+            padding: 8px 12px;
+            border-radius: 6px;
+            margin: 6px 0;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }}
         .update-meta {{
             margin-top: 8px;
             line-height: 1.6;
@@ -689,7 +702,7 @@ class SMTPNotifier(BaseNotifier):
             items += f"""
         <div class="update-item skipped">
             <div class="container-name">{container_name}</div>
-            <div class="version-info">{reason}</div>
+            <div class="version-info">{escape(str(reason))}</div>
         </div>
         """
 
@@ -716,7 +729,15 @@ class SMTPNotifier(BaseNotifier):
             and str(new_version).lower() == "unknown"
         )
 
-        error_html = f'<div class="version-info">{error_message}</div>' if error_message else ""
+        error_output = detail.get("error_output")
+
+        error_html = f'<div class="version-info">{escape(error_message)}</div>' if error_message else ""
+        if error_output:
+            error_html += (
+                '<pre class="script-output" style="font-family: monospace; font-size: 12px; '
+                'white-space: pre-wrap; word-break: break-word;">'
+                f"{escape(error_output)}</pre>"
+            )
 
         if hide_update_meta:
             return f"""
@@ -756,7 +777,7 @@ class SMTPNotifier(BaseNotifier):
 
         warning_items = ""
         for warning in warnings:
-            warning_items += f'<div class="warning-item"><span class="list-marker"></span>{warning}</div>'
+            warning_items += f'<div class="warning-item"><span class="list-marker"></span>{escape(str(warning))}</div>'
 
         return f"""
         <div class="section">

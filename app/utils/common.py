@@ -497,6 +497,45 @@ def normalize_version(version: str) -> Tuple[int, int, int, int]:
     return tuple(parts[:4])  # type: ignore[return-value]
 
 
+def parse_timestamp(value) -> Optional[datetime]:
+    """
+    Parse an RFC 3339 timestamp as returned by registries and the Docker API.
+
+    Accepts a trailing "Z" or a numeric offset and fractional seconds of any
+    precision (Docker reports nanoseconds, Python only handles microseconds).
+    Timestamps without an offset are treated as UTC.
+
+    Returns:
+        datetime | None: Timezone-aware datetime, or None if the value is empty or unparseable
+    """
+    if not value or not isinstance(value, str):
+        return None
+
+    match = re.match(
+        r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$",
+        value.strip(),
+    )
+    if not match:
+        return None
+
+    date_part, time_part, fraction, offset = match.groups()
+    fraction = (fraction or "0")[:6].ljust(6, "0")
+    if not offset or offset == "Z":
+        offset = "+00:00"
+    elif ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
+
+    try:
+        parsed = datetime.fromisoformat(f"{date_part}T{time_part}.{fraction}{offset}")
+    except ValueError:
+        return None
+
+    # Docker reports unknown creation times as year 1
+    if parsed.year < 1971:
+        return None
+    return parsed
+
+
 def parse_duration(duration_str, return_unit="m"):
     """
     Converts duration strings like '10m', '2h', '1d' into desired unit.
